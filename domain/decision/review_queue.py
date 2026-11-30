@@ -526,7 +526,8 @@ def calibrate_threshold_for_budget(
         is_jump_mode = policy_template.mode in ("D2", "D2-Dual") and np.isfinite(
             policy_template.jump_delta
         )
-        span = max(0.005 if is_jump_mode else 1e-4, 4.0 * (hi - lo))
+        rel_span = 0.05 * hi if is_jump_mode else 0.005 * hi
+        span = max(min(rel_span, 0.002), 4.0 * (hi - lo), 1e-6)
         left = max(0.0, hi - span)
         right = min(1.0 if max_p < 1.0 else max_p + 1e-6, hi + span)
         candidates.extend(np.linspace(left, right, int(polish_steps)).tolist())
@@ -546,15 +547,19 @@ def calibrate_threshold_for_budget(
 
     compliant = [item for item in evaluated if item[1].alerts_per_1k <= target + 1e-9]
     if compliant:
-        # Maximize dev event coverage (if available), then closest to target budget, then higher tau
+        # Restrict coverage tie-breaking to candidates strictly matching target budget (within 1.0/1k)
+        near_target = [
+            item for item in compliant if abs(item[1].alerts_per_1k - target) <= 1.0
+        ]
+        pool = near_target if near_target else compliant
+
         def _compliant_key(item: tuple[float, QueueSimulationResult, float | None]) -> tuple[float, float, float]:
             tau_c, sim_c, cov_c = item
             cov_score = float(cov_c) if cov_c is not None else 0.0
-            # Keep candidates within 1% of target or exact budget match prioritized by closeness when dev_y absent
             closeness = -abs(sim_c.alerts_per_1k - target)
-            return (cov_score, closeness, tau_c) if cov_c is not None else (closeness, tau_c, 0.0)
+            return (cov_score, closeness, tau_c) if (cov_c is not None and near_target) else (closeness, cov_score, tau_c)
 
-        best_tau, best_sim, best_cov = max(compliant, key=_compliant_key)
+        best_tau, best_sim, best_cov = max(pool, key=_compliant_key)
     else:
         best_tau, best_sim, best_cov = min(
             evaluated, key=lambda item: (abs(item[1].alerts_per_1k - target), -item[0])
