@@ -9,52 +9,59 @@
 
 - [x] **0.1a 同步远端 `origin/main` 并验证 11 月模块**
   - 已将本地 `main` 快进至 `177f2cc`（标签 `v2026.11-midterm-sync`），拉齐 `domain/labels/time_coarsening.py`、`domain/models/lare.py`、`lar_policy.py`、`policy_set.py`、`selective_review.py`、`pac_safety_net.py`、`scripts/lare_mimic_run.py` 等 10 个 11 月 PR；核心无 DB 单元测试 `90 passed`。
-- [ ] **0.1b 合入仍滞留仓外的 2 组 11 月最新脚本（待队友提交 PR）**（负责人：A / B）
-  - 合入 11 月 18 日 PPT **8 模型全量体征对照（B0–B7，补齐 3,542 万条体征，AP=0.323/0.334）** 的取数、特征、训练与画图脚本。
-  - 合入中期报告附录 B 的 `scripts/lare_controlled_validation.py`。
+- [x] **0.1b 合入仍滞留仓外的 11 月最新脚本（已完成）**（负责人：A / B）
+  - 已于 `92fdb67`（2026-11-24）完整合入 `experiments/`（含 B0–B7 8 模型全量体征管道与结果表，已登记为 V2b 非严格因果历史对照）；原 `lare_controlled_validation.py` 未独立提交，由阶段 2/3 直接在 V3 底座上基于仓内 `time_coarsening.py` + `policy_set.py` 升级复现。
+  - 已取消暂存根目录两份重复草稿文件，并正式确定 V3 多时点网格为等距逐小时 `1..12h`。
 - [x] **0.2 清理与归档淘汰文档**
   - 已通过 `git mv` 将 25 份过时文档（10 月 9 日旧 H4/H5/H6 CUGEW 文档及 7–9 月进度/计划文档）无损归档至 `docs/archive/`（归档区现共 30 份，保留 `preflight.yaml` 与代码注释引用的必需文档）。
   - 已落地新 SSOT 文档：`docs/OPTIMIZATION_SPEC.md`、`docs/ACTION_CHECKLIST.md`、`docs/METRICS_LEDGER.md`，并更新 `AGENTS.md`、`README.md`、`docs/README.md`、`docs/STAGE.md`、`docs/MASTER_NARRATIVE.md`。
 - [x] **0.3 统一旧报告与 PPT 口径冲突**
   - 已在 `docs/METRICS_LEDGER.md` 登记 V0/V1/V2a/V2b 四套历史口径边界，正式作废旧 S2/H4/H5/H6 数字，预留 V3 封版指标槽位。
 
-> **Gate 0 剩余阻塞项**：合入仓外 B0–B7 与 `lare_controlled_validation.py` 脚本；组会拍板多时点网格是否升级为等距逐小时（建议 `1..12h` 或 `1..24h`）。
+> **Gate 0 验收**：✅ **已通过**（`92fdb67` 合仓 + 文档归档 + 网格拍板 `1..12h` 全部落地）。
 
 ---
 
-## 阶段 1：数据底座修复与封版（第 2–3 周 · 2026.12 上中旬）
+## 阶段 1：数据底座修复与封版（2026-11-26 已完成 ✅）
 
-- [ ] **1.1 `labevents.storetime` 专项审计与因果过滤改造**（负责人：A）
-  - 统计全部关键化验的 `storetime IS NULL` 比例与 `storetime - charttime` 延迟分位数（重点核查动脉血气/乳酸 `50813`）。
-  - 主口径强制 `l.storetime IS NOT NULL AND l.storetime <= t`；同步记录 `COALESCE(l.storetime, l.charttime) <= t` 敏感性差异。
-- [ ] **1.2 修复 4 处已定位的源码数据坑**（负责人：A）
-  - 修复 `domain/features/build.py`（L194–200）预入科化验锁死不更新 Bug，改为按 `<= t` 最新可用观测取数（含变化量/极值/缺测标志 $m$/间隔 $\Delta t$）。
-  - 增加**在院存活资格过滤**：每个预测时刻 $t_{s,h}$ 强制满足 `t < outtime` 且 `(deathtime IS NULL OR t < deathtime)`。
-  - 修复 `data_access/mimic_repo.py`（L370）`fetch_gcs_total` 将全缺测变成 `0` 的缺陷（保留 `NULL/NaN`）。
-  - 永久禁用出院结算编码 `diagnoses_icd`（`mimic_repo.py` L547），并在 `tests/test_features_leak.py` 新增断言。
-- [ ] **1.3 统一患者级切分（`subject_id`）与精确结局标签**（负责人：A + B）
-  - 在特征表/样本矩阵及 `migrations/001_layer1_schemas.sql` 显式保留 `subject_id`、`stay_id`、`hour_index`、`intime`、`outtime`、`deathtime`。
-  - 改造 `domain/models/split.py` 支持按 `subject_id` 分层 60/20/20（seed=42）切分 `train / dev / test`，导出唯一 `split_manifest_subject_v3.json`。
-  - 主结局固定为仅使用 `admissions.deathtime` 的未来 12h 院内死亡（不回退 `dod`），保留原始 `deathtime` 供受控粗化使用。
-- [ ] **1.4 编写红线测试并封版**（负责人：A）
-  - 新增 `tests/test_causal_data_v3.py`（断言零 `subject_id` 跨折、在院存活、化验 `storetime <= t`、无泄漏列）。
-  - 导出封版快照与 `data_manifest_v3.json`（含 SHA256），复现新版 B5/B7 并填入 `docs/METRICS_LEDGER.md`。
+- [x] **1.1 `labevents.storetime` 专项审计与因果过滤改造**（负责人：A）
+  - 已完成全库 `158,374,764` 行流式扫描与 ICU 窗口 `5,565,144` 行实证审计，产出 [docs/STORETIME_AUDIT.md](STORETIME_AUDIT.md) 与 `artifacts/v3/storetime_audit.json`：ICU 窗口内有效数值化验 `storetime IS NULL` 为 `0.00%`，延迟分位数 P50=`51m` / P90=`101m` / P99=`253m`（`38.40% > 60m`），同步验证 `strict_storetime` 与 `coalesce_storetime` 覆盖一致，并找回 `833,983` 条（`14.99%`）急诊无 `hadm_id` 入科前化验。
+  - 已同步改造 `data_access/mimic_repo.py`、`domain/models/temporal/lab_temporal.py`、`train_grud.py` 及新版无 DB 管道 `domain/etl/v3_causal_pipeline.py` 强制执行 `storetime <= t`。
+- [x] **1.2 修复已定位的源码数据坑（旧仓 + 新 V3 管道）**（负责人：A）
+  - 已修复 `domain/features/build.py` 预入科化验锁死 Bug 并新增在院存活过滤 `is_eligible_at_hour`；
+  - 已修复 `data_access/mimic_repo.py` `fetch_gcs_total` / `fetch_sofa_components` 全缺测 GCS 归零 Bug，并永久禁用 `fetch_elixhauser` / `fetch_genetic_flags`（调用即抛 `RuntimeError`）；
+  - 已修复 `domain/models/lgbm.py` 推理零填充并移除 `scale_pos_weight`；
+  - 已在 `domain/etl/v3_causal_pipeline.py` 彻底剔除本次住院 `diagnoses_icd`（`hx_*`）、补齐华氏体温 `223761`（找回 `561,947` 行，体温住院覆盖达 `97.1%`）、消除 `_right` 重名列、新增 3 分项完整 GCS 与窗口 `delta`/`miss_*`/`hsince` 特征。
+- [x] **1.3 统一患者级切分（`subject_id`）与精确结局标签**（负责人：A + B）
+  - 已更新 `migrations/001_layer1_schemas.sql` 显式保留 `subject_id`、`intime`、`outtime`、`deathtime`；
+  - 已在 `domain/models/split.py` 新增 `split_frame_by_subject`（60/20/20 分层，`seed=42`），导出 `artifacts/v3/split_manifest_subject_v3.json`；
+  - 主结局固定为仅使用 `admissions.deathtime` 的半开窗 `[t, t+12h)` 死亡（不回退 `dod`），并在 `cohort_audit.parquet` 中保留原始 `deathtime` 供阶段 3 受控粗化。
+- [x] **1.4 编写红线测试并封版（含 V3 强基线 M0）**（负责人：A + B）
+  - 已新增 `tests/test_causal_data_v3.py` 并扩展 `tests/test_features_leak.py`，全量无 DB + 实盘 111 万行零泄漏红线测试 **`114 passed`**；
+  - 已封版 `artifacts/v3/dataset_v3_causal/`（`1,110,304` 行 / `94,261` stays / `65,323` subjects / `1,958` 独立死亡事件 / `382` 特征，SHA256 `6609d00c8848`）及 `data_manifest_v3.json`；
+  - 已通过 `scripts/train_m0_baseline_v3.py` 与 `domain/models/calibration.py` 完成 V3 强基线 M0（单种子 AUPRC `0.4044`；5 种子集成 + Platt 校准 AUPRC **`0.4298 [0.3801, 0.4842]`**、AUROC **`0.9626`**、Brier **`0.007816`**、ECE **`0.000881`**，1,000 次患者级 Bootstrap）并正式登记至 [docs/METRICS_LEDGER.md](METRICS_LEDGER.md)。
+
+> **Gate 1 验收**：✅ **已通过**（全部红线单测全绿、SHA256 冻结、M0 强基线入台账）。
 
 ---
 
-## 阶段 2：算法构建与模型修改（第 4–6 周 · 2026.12 下旬 – 2027.01 上旬）
+## 阶段 2：算法构建与模型修改（2026-11-30 已完成 ✅）
 
-- [ ] **2.1 预测模型修改与自定义目标构建（`domain/models/`，负责人：B）**
-  - **M0 强基线**：移除 `scale_pos_weight`，统一训练与推理缺失处理为 `np.nan`（彻底消除 `lgbm.py` L262 推理填 `0` Bug），实现 `domain/models/calibration.py`（Platt / Isotonic + Brier / ECE / 可靠性曲线）。
-  - **M1a / M1b 事件加权**：实现训练集事件权重归一 $w_{s,h} = \bar{m}/m_s$ 及提前量偏好归一 $u_{s,h}=1+\kappa(\tau_{s,h}/\Delta)$，验证 $\sum_{y=1} w_{s,h}=N_+$。
-  - **M2a 自定义 `fobj`**：新建 `domain/models/event_objective.py`，向量化实现事件级 Smooth-Max (LogSumExp) + BCE 的一阶梯度 $g_{s,h}$ 与严格正定凸 MM 海森 $h_{s,h}$（单轮 $O(N)$，下界保护 `>= 1e-6`），配套事件级早停 `feval`。
-  - **数学单测**：新建 `tests/test_event_objective.py` 通过有限差分梯度校验（误差 $<10^{-6}$）、$\alpha=0$/$m_s=1$ 精确退化检验及极端 logit 数值正定性检验。
-- [ ] **2.2 状态依赖动态复核队列引擎（`domain/decision/`，负责人：B + C）**
-  - 新建 `domain/decision/review_queue.py`：实现因果前向状态转移 $\mathbf{z}_{s,h}=(I_{s,h},\tau^{\mathrm{last}}_{s,h},p^{\mathrm{last}}_{s,h})$ 与策略族 `D0 / D1 / D2 / D2-Dual`（防 `h=0→1` 信息到达假跃升），提供开发集预算标定器（对齐 $B \in \{20, 50, 100\}$ / 千 stay-hour）。
-  - 新建 `domain/decision/event_metrics.py`：输出独立事件首次覆盖率、漏报事件数、提前时长（中位数/IQR）、Event-NNR、重复报警率及复核/升级分离占用；编写 `tests/test_review_queue.py`。
-- [ ] **2.3 扩展现有 LARE 与 $\varepsilon$-近优模块至多自由度策略空间（负责人：A + B）**
-  - 复用并扩展 `domain/labels/time_coarsening.py`：补充重叠/保守判定包装及同翻转率时间无关随机噪声生成器（`seed=0..9`）。
-  - 复用并扩展 `domain/models/policy_set.py` 与 `domain/models/lare.py`：支持在 D2 $(\tau, T_{\mathrm{sil}}, \delta)$ / D2-Dual $(\tau_{\mathrm{low}}, \tau_{\mathrm{high}}, T_{\mathrm{sil}}, \delta)$ 策略空间枚举，计算住院级去重 Jaccard、共识/争议集、$D_{\mathrm{within}}(\varepsilon)$ 与 $D_{\mathrm{cross}}(\varepsilon, g)$（支持 $\varepsilon \in \{0,1,2,5\}$ 例与开发集 1-SE 带宽）。
+- [x] **2.1 预测模型修改与自定义目标构建（`domain/models/`，负责人：B）**
+  - **M0 强基线**：已在阶段 1 完成 `scale_pos_weight` 移除、`np.nan` 缺失统一与 `domain/models/calibration.py`（Platt / Isotonic + Brier / ECE / 可靠性曲线 + 患者级 Bootstrap）。
+  - **M1a / M1b 事件加权**：已在 `domain/models/event_objective.py` 实现 `compute_event_weights`（事件权重归一 $w_{s,h} = \bar{m}/m_s$ 及提前量偏好归一 $u_{s,h}=1+\kappa(\tau_{s,h}/\Delta)$），内置断言校验 $\sum_{y=1} w_{s,h}=N_+$ 与单事件权重和恒等于 $\bar{m}$。
+  - **M2a 自定义 `fobj`**：已在 `domain/models/event_objective.py` 向量化实现 `EventSmoothMaxBCEObjective`（事件级 Smooth-Max + BCE 精确一阶梯度 $g_{s,h}$ 与严格正定凸 MM 海森 $h_{s,h} \ge 10^{-6}$）、早停 `make_event_loss_feval` 及显式注入 `init_score = logit(train_pos_rate)` 的 `fit_lgbm_event_model`。
+  - **数学单测**：新建 `tests/test_event_objective.py`（18 passed），全部通过 9 组 $(\alpha,\tau)$ 有限差分梯度检验（误差 $<10^{-6}$）、$\alpha=0$/$m_s=1$ 精确退化检验（误差 $<10^{-12}$）、MM 凸上界校验、极端 logit `[-30, +30]` 数值稳定性及 LightGBM 4.6 单调收敛与原生 `binary` 精度对齐检验。
+- [x] **2.2 状态依赖动态复核队列引擎（`domain/decision/`，负责人：B + C）**
+  - 新建 `domain/decision/review_queue.py`：实现因果前向状态转移 $\mathbf{z}_{s,h}=(I_{s,h},\tau^{\mathrm{last}}_{s,h},p^{\mathrm{last}}_{s,h})$、边际效用 `marginal_utility`、四策略族 `D0 / D1 / D2 / D2-Dual`、`PreparedQueueData` 预索引仿真与 dev 预算标定器 `calibrate_threshold_for_budget`（对齐 $B \in \{20, 50, 100\}$ / 千 stay-hour，含饱和保护与局部微调）。
+  - 新建 `domain/decision/event_metrics.py`：输出独立事件首次覆盖率、漏报事件数、提前时长（中位数/IQR/均值）、Event-NNR、重复报警率、复核/升级分离占用，以及按 `subject_id` 聚合的千次整组 Bootstrap 与配对差值检验；新建 `tests/test_review_queue.py`（18 passed，含 5 例迷你队列逐时点精确手算断言）。
+- [x] **2.3 扩展现有 LARE 与 $\varepsilon$-近优模块至多自由度策略空间（负责人：A + B）**
+  - 向后兼容扩展 `domain/labels/time_coarsening.py`：保留原有纯函数不变，新增向量化存活队列粗化 `coarsen_survival_labels`（支持 `overlap` / `conservative` 与 `datetime64` 自然日对齐）及同翻转率时间无关随机噪声生成器 `generate_matched_random_noise`。
+  - 新建 `domain/decision/policy_stability.py`（保持旧 `domain/models/policy_set.py` 零改动）：支持 D2 / D2-Dual 多自由度策略网格枚举、`compute_dev_one_se_bandwidth`、住院级去重 Jaccard、共识/争议集划分、$D_{\mathrm{within}}(\varepsilon)$ vs $D_{\mathrm{cross}}(\varepsilon, g)$ 归因判定、LARE 实验 A/B 以及多自由度 min-max `select_lar_dynamic_policy`；新建 `tests/test_policy_stability.py`（7 passed）。
+- [x] **2.4 Gate 2 端到端烟雾与全仓验收**
+  - 新建并运行 `scripts/smoke_stage2_v3.py`，直接衔接阶段 1 封版 `dataset_v3_causal` 与 `preds_m0_v3_causal.parquet` 跑通三大支柱并落盘 `artifacts/v3/smoke_stage2_v3.json`；ADR-001 分层边界检查通过，全仓无 DB + 实盘红线单测 **`157 passed`**。
+
+> **Gate 2 验收**：✅ **已通过**（M2a 梯度误差 $<10^{-6}$、43 项新增算法单测与 114 项历史单测共 `157 passed`、端到端烟雾验收通过）。
 
 ---
 
