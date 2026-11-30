@@ -257,7 +257,9 @@ def fetch_lab_sequences(
               AND l.itemid IN ({",".join(str(x) for x in itemids)})
               AND l.charttime >= {start_sql}
               AND l.charttime < i.intime + INTERVAL '{h} hours'
-            ORDER BY i.stay_id, l.charttime
+              AND l.storetime IS NOT NULL
+              AND l.storetime <= i.intime + INTERVAL '{h} hours'
+            ORDER BY i.stay_id, l.storetime, l.charttime
         """
         with layer0.connect() as c:
             rows = c.execute(

@@ -100,8 +100,9 @@ def fetch_grud_sequences(
         FROM mimiciv_icu.icustays i
         JOIN mimiciv_hosp.labevents l ON i.hadm_id = l.hadm_id
         WHERE l.charttime >= i.intime AND l.charttime < i.intime + INTERVAL '{LOOKBACK_HOURS} hours'
+          AND l.storetime IS NOT NULL AND l.storetime <= i.intime + INTERVAL '{LOOKBACK_HOURS} hours'
           AND l.valuenum IS NOT NULL AND l.itemid IN ({",".join(str(v) for v in lab_iids)})
-          AND i.stay_id IN :sids ORDER BY i.stay_id, l.charttime"""
+          AND i.stay_id IN :sids ORDER BY i.stay_id, l.storetime, l.charttime"""
     label_sql = """SELECT stay_id, label FROM label.mortality_12h WHERE hour_index=:h AND stay_id IN :sids"""
 
     for bs in range(0, len(stay_ids), batch_size):

@@ -31,6 +31,8 @@ denied:
   - los_hours
   - dod
   - outtime
+  - deathtime
+  - diagnoses_icd
 
 notes: |
   S2: one row per (stay_id, hour_index) for each h in prediction_hours.

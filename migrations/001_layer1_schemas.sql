@@ -13,20 +13,38 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA label GRANT ALL ON TABLES TO icu_dev;
 ALTER DEFAULT PRIVILEGES IN SCHEMA model GRANT ALL ON TABLES TO icu_dev;
 ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT ALL ON TABLES TO icu_dev;
 
--- P0 占位：ETL 完成后填充
+-- P0/V3 特征与标签表（显式保留患者与时间因果元数据列）
 CREATE TABLE IF NOT EXISTS feat.sample_matrix (
-    stay_id     BIGINT NOT NULL,
-    hour_index  INT NOT NULL,
+    stay_id      BIGINT NOT NULL,
+    hour_index   INT NOT NULL,
+    subject_id   BIGINT,
+    intime       TIMESTAMP,
+    outtime      TIMESTAMP,
+    deathtime    TIMESTAMP,
     feature_json JSONB,
     PRIMARY KEY (stay_id, hour_index)
 );
 
+ALTER TABLE feat.sample_matrix ADD COLUMN IF NOT EXISTS subject_id BIGINT;
+ALTER TABLE feat.sample_matrix ADD COLUMN IF NOT EXISTS intime TIMESTAMP;
+ALTER TABLE feat.sample_matrix ADD COLUMN IF NOT EXISTS outtime TIMESTAMP;
+ALTER TABLE feat.sample_matrix ADD COLUMN IF NOT EXISTS deathtime TIMESTAMP;
+
 CREATE TABLE IF NOT EXISTS label.mortality_12h (
     stay_id     BIGINT NOT NULL,
     hour_index  INT NOT NULL,
+    subject_id  BIGINT,
+    intime      TIMESTAMP,
+    outtime     TIMESTAMP,
+    deathtime   TIMESTAMP,
     label       SMALLINT NOT NULL,
     PRIMARY KEY (stay_id, hour_index)
 );
+
+ALTER TABLE label.mortality_12h ADD COLUMN IF NOT EXISTS subject_id BIGINT;
+ALTER TABLE label.mortality_12h ADD COLUMN IF NOT EXISTS intime TIMESTAMP;
+ALTER TABLE label.mortality_12h ADD COLUMN IF NOT EXISTS outtime TIMESTAMP;
+ALTER TABLE label.mortality_12h ADD COLUMN IF NOT EXISTS deathtime TIMESTAMP;
 
 CREATE TABLE IF NOT EXISTS model.registry (
     id          SERIAL PRIMARY KEY,

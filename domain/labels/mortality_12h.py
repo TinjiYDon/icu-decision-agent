@@ -11,9 +11,26 @@ from typing import Any
 from sqlalchemy import text
 
 from data_access.mimic_repo import fetch_cohort
-from domain.features.build import prediction_hour_index, prediction_hours
+from domain.features.build import is_eligible_at_hour, prediction_hour_index, prediction_hours
 from infra.config import load_yaml
 from infra.db import get_engine
+
+
+def strict_deathtime_label(
+    intime: datetime | None,
+    deathtime: datetime | None,
+    hour_index: float,
+    horizon_hours: float = 12.0,
+) -> int:
+    """V3 strict causal 12h in-hospital mortality label: I{deathtime in [t, t + horizon)}.
+
+    Never falls back to date-level `dod`.
+    """
+    if intime is None or deathtime is None:
+        return 0
+    t = intime + timedelta(hours=float(hour_index))
+    t_end = t + timedelta(hours=float(horizon_hours))
+    return 1 if (t <= deathtime < t_end) else 0
 
 
 def resolve_death_time(row: dict[str, Any]) -> tuple[Any, str]:
@@ -66,16 +83,24 @@ def build_labels() -> dict:
         conn.execute(text("TRUNCATE label.mortality_12h"))
         for h in hours:
             for row in rows:
+                if not is_eligible_at_hour(row, h):
+                    continue
                 intime = row["intime"]
-                death, src = resolve_death_time(row)
-                if prefer == "dod":
-                    death, src = row.get("dod"), ("dod" if row.get("dod") is not None else "none")
-                src_counts[src] = src_counts.get(src, 0) + 1
-                if intime is None:
-                    label = 0
+                if prefer == "deathtime_strict":
+                    dt = row.get("deathtime")
+                    src = "deathtime" if dt is not None else "none"
+                    src_counts[src] = src_counts.get(src, 0) + 1
+                    label = strict_deathtime_label(intime, dt, h, horizon)
                 else:
-                    t = intime + timedelta(hours=h)
-                    label = death_within_window(t, t + timedelta(hours=horizon), death)
+                    death, src = resolve_death_time(row)
+                    if prefer == "dod":
+                        death, src = row.get("dod"), ("dod" if row.get("dod") is not None else "none")
+                    src_counts[src] = src_counts.get(src, 0) + 1
+                    if intime is None:
+                        label = 0
+                    else:
+                        t = intime + timedelta(hours=h)
+                        label = death_within_window(t, t + timedelta(hours=horizon), death)
                 pos += label
                 n += 1
                 conn.execute(

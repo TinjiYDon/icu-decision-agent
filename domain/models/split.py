@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedShuffleSplit
 
@@ -13,6 +14,7 @@ from infra.config import load_yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 ARTIFACT_DIR = ROOT / "artifacts" / "models"
+V3_ARTIFACT_DIR = ROOT / "artifacts" / "v3"
 
 
 def split_frame_by_stay(
@@ -175,3 +177,144 @@ def load_split_assignment(
         except (TypeError, ValueError):
             continue
     return out or None
+
+
+def split_frame_by_subject(
+    df: pd.DataFrame,
+    *,
+    subject_col: str = "subject_id",
+    stay_col: str = "stay_id",
+    label_col: str = "label",
+    train_ratio: float = 0.6,
+    val_ratio: float = 0.2,
+    test_ratio: float = 0.2,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """V3 patient-level stratified 60/20/20 split by `subject_id`.
+
+    All hospital admissions, ICU stays, and prediction hours belonging to the same
+    `subject_id` are assigned to the same fold (`train`, `dev`, or `test`), stratified
+    by whether the patient ever had `label == 1`.
+    Returns `(train_df, dev_df, test_df, manifest)`.
+    """
+    missing = {subject_col, label_col}.difference(df.columns)
+    if missing:
+        raise ValueError(f"missing columns: {sorted(missing)}")
+    total = float(train_ratio) + float(val_ratio) + float(test_ratio)
+    if abs(total - 1.0) > 1e-6:
+        raise ValueError(f"split ratios must sum to 1, got {total}")
+
+    if stay_col in df.columns and "hour_index" in df.columns:
+        key_counts = df.groupby([stay_col, "hour_index"], dropna=False)[label_col].nunique(dropna=False)
+        conflicting = key_counts[key_counts > 1]
+        if not conflicting.empty:
+            raise ValueError(f"{len(conflicting)} stay/hour pairs have conflicting labels")
+
+    if df[subject_col].isna().any():
+        raise ValueError("subject_id must not be null")
+    if df[label_col].isna().any():
+        raise ValueError("labels must not be null")
+    unexpected = set(df[label_col].unique()).difference({0, 1})
+    if unexpected:
+        raise ValueError(f"labels must be binary 0/1, got {sorted(unexpected)}")
+
+    subj = (
+        df.groupby(subject_col, dropna=False)[label_col]
+        .max()
+        .reset_index()
+        .sort_values(subject_col)
+        .reset_index(drop=True)
+    )
+    n = len(subj)
+    if n < 3:
+        raise ValueError("at least 3 unique subjects are required for train/dev/test split")
+
+    rng = np.random.default_rng(int(seed))
+    train_ids: set[int] = set()
+    dev_ids: set[int] = set()
+    test_ids: set[int] = set()
+
+    class_counts = subj[label_col].value_counts()
+    can_stratify = len(class_counts) > 1 and int(class_counts.min()) >= 3
+
+    if can_stratify:
+        for cls in (0, 1):
+            part = subj[subj[label_col] == cls][subject_col].to_numpy()
+            perm = rng.permutation(len(part))
+            part = part[perm]
+            m = len(part)
+            m_tr = max(1, min(int(round(m * train_ratio)), m - 2))
+            m_dv = max(1, min(int(round(m * val_ratio)), m - m_tr - 1))
+            train_ids.update(int(x) for x in part[:m_tr])
+            dev_ids.update(int(x) for x in part[m_tr : m_tr + m_dv])
+            test_ids.update(int(x) for x in part[m_tr + m_dv :])
+    else:
+        part = subj[subject_col].to_numpy()
+        part = part[rng.permutation(n)]
+        n_tr = max(1, min(int(round(n * train_ratio)), n - 2))
+        n_dv = max(1, min(int(round(n * val_ratio)), n - n_tr - 1))
+        train_ids.update(int(x) for x in part[:n_tr])
+        dev_ids.update(int(x) for x in part[n_tr : n_tr + n_dv])
+        test_ids.update(int(x) for x in part[n_tr + n_dv :])
+
+    assert train_ids.isdisjoint(dev_ids) and train_ids.isdisjoint(test_ids) and dev_ids.isdisjoint(test_ids)
+
+    train_df = df[df[subject_col].isin(train_ids)].copy()
+    dev_df = df[df[subject_col].isin(dev_ids)].copy()
+    test_df = df[df[subject_col].isin(test_ids)].copy()
+
+    if stay_col in df.columns:
+        tr_st, dv_st, te_st = set(train_df[stay_col]), set(dev_df[stay_col]), set(test_df[stay_col])
+        assert tr_st.isdisjoint(dv_st) and tr_st.isdisjoint(te_st) and dv_st.isdisjoint(te_st)
+
+    subj_map = dict(zip(subj[subject_col].astype(int), subj[label_col].astype(int)))
+    fold_ids = {"train": sorted(train_ids), "dev": sorted(dev_ids), "test": sorted(test_ids)}
+    subj_class_counts = {
+        fold: {
+            "negative": sum(1 for sid in ids if subj_map[sid] == 0),
+            "positive": sum(1 for sid in ids if subj_map[sid] == 1),
+        }
+        for fold, ids in fold_ids.items()
+    }
+    subj_pos_rate = {
+        fold: (subj_class_counts[fold]["positive"] / len(ids) if ids else None)
+        for fold, ids in fold_ids.items()
+    }
+    n_stays = (
+        {
+            "train": int(train_df[stay_col].nunique()),
+            "dev": int(dev_df[stay_col].nunique()),
+            "test": int(test_df[stay_col].nunique()),
+        }
+        if stay_col in df.columns
+        else None
+    )
+    manifest: dict[str, Any] = {
+        "version": "v3_subject_60_20_20",
+        "unit": subject_col,
+        "seed": int(seed),
+        "stratified": can_stratify,
+        "ratios": {"train": float(train_ratio), "dev": float(val_ratio), "test": float(test_ratio)},
+        "n_subjects": {fold: len(ids) for fold, ids in fold_ids.items()},
+        "n_stays": n_stays,
+        "n_rows": {"train": len(train_df), "dev": len(dev_df), "test": len(test_df)},
+        "subject_class_counts": subj_class_counts,
+        "subject_positive_rate": subj_pos_rate,
+        "subject_ids": fold_ids,
+        "assignment": {
+            **{str(s): "train" for s in fold_ids["train"]},
+            **{str(s): "dev" for s in fold_ids["dev"]},
+            **{str(s): "test" for s in fold_ids["test"]},
+        },
+    }
+    return train_df, dev_df, test_df, manifest
+
+
+def save_subject_split_manifest(
+    manifest: dict[str, Any],
+    path: Path | None = None,
+) -> Path:
+    out_path = path or (V3_ARTIFACT_DIR / "split_manifest_subject_v3.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out_path

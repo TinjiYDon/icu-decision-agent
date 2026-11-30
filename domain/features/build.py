@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import timedelta
 
 from sqlalchemy import text
 
@@ -85,10 +86,10 @@ GCS_SUB_COLS = ["gcs_eye", "gcs_verbal", "gcs_motor"]
 # ── 机械通气标志 ──
 VENT_COLS = ["vent_flag"]
 
-# ── Wave A 全量特征列（所有合法特征） ──
+# ── Wave A 全量特征列（所有合法因果特征；已永久移除出院结算 diagnoses_icd 派生的 ELIX_COLS / GENETIC_COLS） ──
 WAVE_A_FULL_COLS = (
-    BASE_COLS + LAB_COLS + VITAL_COLS + ADMIT_COLS + GENETIC_COLS
-    + ELIX_COLS + SOFA_COLS + ABG_COLS + GCS_SUB_COLS + VENT_COLS
+    BASE_COLS + LAB_COLS + VITAL_COLS + ADMIT_COLS
+    + SOFA_COLS + ABG_COLS + GCS_SUB_COLS + VENT_COLS
     + [
         "pre_icu_los_hours", "gcs_total", "vasopressor_1h",
         "shock_index", "spo2_fio2_ratio",
@@ -161,6 +162,25 @@ def _admit_flags(info: dict | None) -> dict[str, int]:
     }
 
 
+def is_eligible_at_hour(row: dict, hour_index: float) -> bool:
+    """V3 survival & in-ICU eligibility filter at prediction time t = intime + hour_index.
+
+    Requires: intime is not None, t < outtime (when outtime present),
+    and t < deathtime (when deathtime present).
+    """
+    intime = row.get("intime")
+    if intime is None:
+        return False
+    t = intime + timedelta(hours=float(hour_index))
+    outtime = row.get("outtime")
+    if outtime is not None and not (t < outtime):
+        return False
+    deathtime = row.get("deathtime")
+    if deathtime is not None and not (t < deathtime):
+        return False
+    return True
+
+
 def _json_safe(obj):
     """Convert NaN/None to None for JSON serialization."""
     if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
@@ -190,13 +210,13 @@ def row_to_features(
     }
     feat.update(_careunit_flags(row.get("first_careunit")))
 
-    # 化验：优先预ICU，否则入ICU后1h内
+    # 化验：最新可用观测优先（入ICU后 <= intime+h 的最新可用化验覆盖入科前旧值）
     for lab_name in LAB_ITEMIDS:
         val = None
-        if pre_icu_labs and lab_name in pre_icu_labs:
-            val = pre_icu_labs[lab_name]
-        elif first_icu_labs and lab_name in first_icu_labs:
+        if first_icu_labs and lab_name in first_icu_labs and first_icu_labs[lab_name] is not None:
             val = first_icu_labs[lab_name]
+        elif pre_icu_labs and lab_name in pre_icu_labs:
+            val = pre_icu_labs[lab_name]
         feat[f"lab_{lab_name}"] = val
 
     # 生命体征：入ICU后第一个值
@@ -295,6 +315,8 @@ def build_features() -> dict:
             gcs = fetch_gcs_total(window_hours=h)
             vaso = fetch_vasopressor_1h(window_hours=h)
             for row in rows:
+                if not is_eligible_at_hour(row, h):
+                    continue
                 sid = row["stay_id"]
                 feat = row_to_features(
                     row,

@@ -161,21 +161,34 @@ def _vital_itemid_list() -> str:
     return ",".join(str(v) for v in VITAL_ITEMIDS.values())
 
 
-def fetch_pre_icu_labs() -> dict[int, dict[str, float]]:
-    """Last lab value BEFORE intime for each stay → {stay_id: {lab_name: value}}."""
+def fetch_pre_icu_labs(*, require_storetime: bool = True) -> dict[int, dict[str, float]]:
+    """Last lab value available BEFORE intime for each stay → {stay_id: {lab_name: value}}.
+
+    V3 causal default (`require_storetime=True`): enforces `l.storetime IS NOT NULL AND l.storetime < i.intime`.
+    Sensitivity mode (`require_storetime=False`): uses `COALESCE(l.storetime, l.charttime) < i.intime`.
+    """
     source = get_data_source()
     if source == "mock":
         return {}
+    avail_cond = (
+        "l.storetime IS NOT NULL AND l.storetime < i.intime"
+        if require_storetime
+        else "COALESCE(l.storetime, l.charttime) < i.intime"
+    )
     sql = f"""
         WITH ranked AS (
             SELECT
                 i.stay_id,
                 l.itemid,
                 l.valuenum,
-                ROW_NUMBER() OVER (PARTITION BY i.stay_id, l.itemid ORDER BY l.charttime DESC) AS rn
+                ROW_NUMBER() OVER (
+                    PARTITION BY i.stay_id, l.itemid
+                    ORDER BY COALESCE(l.storetime, l.charttime) DESC, l.charttime DESC
+                ) AS rn
             FROM mimiciv_icu.icustays i
             JOIN mimiciv_hosp.labevents l ON i.hadm_id = l.hadm_id
-            WHERE l.charttime < i.intime
+            WHERE {avail_cond}
+              AND l.charttime < i.intime
               AND l.valuenum IS NOT NULL
               AND l.itemid IN ({_itemid_list()})
         )
@@ -237,26 +250,39 @@ def fetch_first_icu_vitals(window_hours: int | None = None) -> dict[int, dict[st
     return result
 
 
-def fetch_first_icu_labs(window_hours: int | None = None) -> dict[int, dict[str, float]]:
-    """Latest lab value up to intime+window_hours per stay.
+def fetch_first_icu_labs(
+    window_hours: int | None = None,
+    *,
+    require_storetime: bool = True,
+) -> dict[int, dict[str, float]]:
+    """Latest lab value available up to intime+window_hours per stay.
 
-    Uses last-observation-carried-forward so features differ across h.
-    Used as fallback when pre-ICU labs are not available.
+    V3 causal default (`require_storetime=True`): enforces `l.storetime IS NOT NULL AND l.storetime <= t`.
+    Sensitivity mode (`require_storetime=False`): uses `COALESCE(l.storetime, l.charttime) <= t`.
     """
     source = get_data_source()
     if source == "mock":
         return {}
     wh = _wh(window_hours)
+    avail_cond = (
+        f"l.storetime IS NOT NULL AND l.storetime <= i.intime + INTERVAL '{wh} hours'"
+        if require_storetime
+        else f"COALESCE(l.storetime, l.charttime) <= i.intime + INTERVAL '{wh} hours'"
+    )
     sql = f"""
         WITH ranked AS (
             SELECT
                 i.stay_id,
                 l.itemid,
                 l.valuenum,
-                ROW_NUMBER() OVER (PARTITION BY i.stay_id, l.itemid ORDER BY l.charttime DESC) AS rn
+                ROW_NUMBER() OVER (
+                    PARTITION BY i.stay_id, l.itemid
+                    ORDER BY COALESCE(l.storetime, l.charttime) DESC, l.charttime DESC
+                ) AS rn
             FROM mimiciv_icu.icustays i
             JOIN mimiciv_hosp.labevents l ON i.hadm_id = l.hadm_id
-            WHERE l.charttime <= i.intime + INTERVAL '{wh} hours'
+            WHERE {avail_cond}
+              AND l.charttime <= i.intime + INTERVAL '{wh} hours'
               AND l.valuenum IS NOT NULL
               AND l.itemid IN ({_itemid_list()})
         )
@@ -296,23 +322,10 @@ def fetch_admission_info() -> dict[int, dict[str, Any]]:
 
 
 def fetch_genetic_flags() -> dict[int, dict[str, int]]:
-    """Genetic / congenital / family-history flags from diagnoses_icd per stay."""
-    source = get_data_source()
-    if source == "mock":
-        return {}
-    sql = """
-        SELECT
-            i.stay_id,
-            MAX(CASE WHEN d.icd_code LIKE 'Q%' AND d.icd_version = 10 THEN 1 ELSE 0 END) AS has_q_code,
-            MAX(CASE WHEN d.icd_code LIKE 'Q2%' AND d.icd_version = 10 THEN 1 ELSE 0 END) AS has_congenital_heart,
-            MAX(CASE WHEN d.icd_code = 'Z8249' AND d.icd_version = 10 THEN 1 ELSE 0 END) AS has_family_ihd
-        FROM mimiciv_icu.icustays i
-        LEFT JOIN mimiciv_hosp.diagnoses_icd d ON i.hadm_id = d.hadm_id
-        GROUP BY i.stay_id
-    """
-    with _read_engine().connect() as conn:
-        rows = conn.execute(text(sql)).mappings().all()
-    return {r["stay_id"]: dict(r) for r in rows}
+    """Disabled under V3 causal rules (`diagnoses_icd` is discharge-coded)."""
+    raise RuntimeError(
+        "diagnoses_icd is assigned at hospital discharge and is permanently disabled under V3 causal rules."
+    )
 
 
 # ── Wave2.6 新特征 ─────────────────────────────────────────────────
@@ -336,7 +349,11 @@ def fetch_pre_icu_los() -> dict[int, float]:
 
 
 def fetch_gcs_total(window_hours: int | None = None) -> dict[int, int]:
-    """GCS total score (E+V+M) — first recorded values within 1h of intime."""
+    """GCS total score (E+V+M) — first recorded values within window_hours of intime.
+
+    Preserves missingness: stays where all three GCS components are unrecorded are omitted
+    (returning None via .get(sid) rather than coalescing 0+0+0=0).
+    """
     source = get_data_source()
     if source == "mock":
         return {}
@@ -346,7 +363,7 @@ def fetch_gcs_total(window_hours: int | None = None) -> dict[int, int]:
             FROM mimiciv_icu.chartevents c
             JOIN mimiciv_icu.icustays i ON c.stay_id = i.stay_id
             WHERE c.itemid = 220739 AND c.valuenum IS NOT NULL
-              AND c.charttime >= i.intime AND c.charttime < i.intime + INTERVAL '{_wh(window_hours)} hours'
+              AND c.charttime >= i.intime AND c.charttime <= i.intime + INTERVAL '{_wh(window_hours)} hours'
             ORDER BY c.stay_id, c.charttime
         ),
         verbal AS (
@@ -354,7 +371,7 @@ def fetch_gcs_total(window_hours: int | None = None) -> dict[int, int]:
             FROM mimiciv_icu.chartevents c
             JOIN mimiciv_icu.icustays i ON c.stay_id = i.stay_id
             WHERE c.itemid = 223900 AND c.valuenum IS NOT NULL
-              AND c.charttime >= i.intime AND c.charttime < i.intime + INTERVAL '{_wh(window_hours)} hours'
+              AND c.charttime >= i.intime AND c.charttime <= i.intime + INTERVAL '{_wh(window_hours)} hours'
             ORDER BY c.stay_id, c.charttime
         ),
         motor AS (
@@ -362,12 +379,15 @@ def fetch_gcs_total(window_hours: int | None = None) -> dict[int, int]:
             FROM mimiciv_icu.chartevents c
             JOIN mimiciv_icu.icustays i ON c.stay_id = i.stay_id
             WHERE c.itemid = 223901 AND c.valuenum IS NOT NULL
-              AND c.charttime >= i.intime AND c.charttime < i.intime + INTERVAL '{_wh(window_hours)} hours'
+              AND c.charttime >= i.intime AND c.charttime <= i.intime + INTERVAL '{_wh(window_hours)} hours'
             ORDER BY c.stay_id, c.charttime
         )
         SELECT
             i.stay_id,
-            (COALESCE(e.valuenum, 0) + COALESCE(v.valuenum, 0) + COALESCE(m.valuenum, 0)) AS gcs_total
+            CASE
+                WHEN e.valuenum IS NULL AND v.valuenum IS NULL AND m.valuenum IS NULL THEN NULL
+                ELSE (COALESCE(e.valuenum, 0) + COALESCE(v.valuenum, 0) + COALESCE(m.valuenum, 0))
+            END AS gcs_total
         FROM mimiciv_icu.icustays i
         LEFT JOIN eye e ON i.stay_id = e.stay_id
         LEFT JOIN verbal v ON i.stay_id = v.stay_id
@@ -375,7 +395,7 @@ def fetch_gcs_total(window_hours: int | None = None) -> dict[int, int]:
     """
     with _read_engine().connect() as conn:
         rows = conn.execute(text(sql)).mappings().all()
-    return {r["stay_id"]: int(r["gcs_total"]) for r in rows}
+    return {r["stay_id"]: int(r["gcs_total"]) for r in rows if r["gcs_total"] is not None}
 
 
 def fetch_vasopressor_1h(window_hours: int | None = None) -> dict[int, int]:
@@ -543,28 +563,10 @@ def _elixhauser_sql() -> str:
 
 
 def fetch_elixhauser() -> dict[int, dict[str, int]]:
-    """Elixhauser comorbidity flags (30 categories) from diagnoses_icd.
-    All ICD codes are present-on-admission → no leakage risk.
-    """
-    source = get_data_source()
-    if source == "mock":
-        return {}
-    case_clauses = _elixhauser_sql()
-    sql = f"""
-        SELECT
-            i.stay_id,
-            {case_clauses}
-        FROM mimiciv_icu.icustays i
-        LEFT JOIN mimiciv_hosp.diagnoses_icd d ON i.hadm_id = d.hadm_id
-        GROUP BY i.stay_id
-    """
-    with _read_engine().connect() as conn:
-        rows = conn.execute(text(sql)).mappings().all()
-    result: dict[int, dict[str, int]] = {}
-    for r in rows:
-        sid = r["stay_id"]
-        result[sid] = {f"elix_{cat}": int(r[f"elix_{cat}"]) for cat in ELIXHAUSER_CATEGORIES}
-    return result
+    """Disabled under V3 causal rules (`diagnoses_icd` is discharge-coded and leaks outcome)."""
+    raise RuntimeError(
+        "diagnoses_icd is assigned at hospital discharge and is permanently disabled under V3 causal rules."
+    )
 
 
 def fetch_sofa_components(window_hours: int | None = None) -> dict[int, dict[str, int]]:
@@ -643,12 +645,15 @@ def fetch_sofa_components(window_hours: int | None = None) -> dict[int, dict[str
         for r in rows:
             vent_map[r["stay_id"]] = 1
 
-        # Labevents: Platelets, Bilirubin, Creatinine
+        # Labevents: Platelets, Bilirubin, Creatinine (storetime causal cutoff)
         sql_labs = f"""
             SELECT i.stay_id, l.itemid, l.valuenum
             FROM mimiciv_icu.icustays i
             JOIN mimiciv_hosp.labevents l ON i.hadm_id = l.hadm_id
-            WHERE l.charttime >= i.intime AND l.charttime < i.intime + INTERVAL '{_wh(window_hours)} hours'
+            WHERE l.charttime >= i.intime
+              AND l.charttime <= i.intime + INTERVAL '{_wh(window_hours)} hours'
+              AND l.storetime IS NOT NULL
+              AND l.storetime <= i.intime + INTERVAL '{_wh(window_hours)} hours'
               AND l.valuenum IS NOT NULL
               AND l.itemid IN (51265, 50885, 50912)
         """
@@ -760,17 +765,20 @@ def fetch_sofa_components(window_hours: int | None = None) -> dict[int, dict[str
         else:
             sofa_cardio = 0
 
-        # Neurological SOFA
-        gcs = (gcs_eye_map.get(sid, 0) + gcs_verbal_map.get(sid, 0)
-               + gcs_motor_map.get(sid, 0))
-        if gcs < 6:
-            sofa_neuro = 4
-        elif gcs < 10:
-            sofa_neuro = 3
-        elif gcs < 13:
-            sofa_neuro = 2
-        elif gcs < 15:
-            sofa_neuro = 1
+        # Neurological SOFA (missing all 3 GCS components -> 0, not 0<6 -> 4)
+        if sid in gcs_eye_map or sid in gcs_verbal_map or sid in gcs_motor_map:
+            gcs = (gcs_eye_map.get(sid, 0) + gcs_verbal_map.get(sid, 0)
+                   + gcs_motor_map.get(sid, 0))
+            if gcs < 6:
+                sofa_neuro = 4
+            elif gcs < 10:
+                sofa_neuro = 3
+            elif gcs < 13:
+                sofa_neuro = 2
+            elif gcs < 15:
+                sofa_neuro = 1
+            else:
+                sofa_neuro = 0
         else:
             sofa_neuro = 0
 
@@ -838,10 +846,15 @@ def fetch_abg_first(window_hours: int | None = None) -> dict[int, dict[str, floa
         ORDER BY c.stay_id, c.charttime
     ),
     fio2_lab AS (
-        SELECT DISTINCT ON (l.hadm_id) l.hadm_id, l.valuenum AS abg_fio2
-        FROM mimiciv_hosp.labevents l
+        SELECT DISTINCT ON (i.stay_id) i.stay_id, l.valuenum AS abg_fio2
+        FROM mimiciv_icu.icustays i
+        JOIN mimiciv_hosp.labevents l ON i.hadm_id = l.hadm_id
         WHERE l.itemid = 50816 AND l.valuenum IS NOT NULL
-        ORDER BY l.hadm_id, l.charttime
+          AND l.charttime >= i.intime
+          AND l.charttime <= i.intime + INTERVAL '{_wh(window_hours)} hours'
+          AND l.storetime IS NOT NULL
+          AND l.storetime <= i.intime + INTERVAL '{_wh(window_hours)} hours'
+        ORDER BY i.stay_id, l.storetime, l.charttime
     ),
     intub_flag AS (
         SELECT DISTINCT ON (c.stay_id) c.stay_id,
@@ -863,7 +876,7 @@ def fetch_abg_first(window_hours: int | None = None) -> dict[int, dict[str, floa
     FROM mimiciv_icu.icustays i
     LEFT JOIN pao2_first p ON i.stay_id = p.stay_id
     LEFT JOIN paco2_first pc ON i.stay_id = pc.stay_id
-    LEFT JOIN fio2_lab fl ON i.hadm_id = fl.hadm_id
+    LEFT JOIN fio2_lab fl ON i.stay_id = fl.stay_id
     LEFT JOIN intub_flag itf ON i.stay_id = itf.stay_id
     """
     with _read_engine().connect() as conn:

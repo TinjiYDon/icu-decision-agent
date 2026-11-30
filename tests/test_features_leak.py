@@ -1,16 +1,78 @@
-from domain.features.build import FEATURE_COLS, row_to_features
-from domain.models.split import split_frame_by_stay
-from infra.config import load_yaml
+from datetime import datetime
+
+import numpy as np
 import pandas as pd
 import pytest
 
+from data_access.mimic_repo import fetch_elixhauser, fetch_genetic_flags
+from domain.features.build import (
+    FEATURE_COLS,
+    WAVE_A_FULL_COLS,
+    is_eligible_at_hour,
+    row_to_features,
+)
+from domain.models.split import split_frame_by_stay, split_frame_by_subject
+from infra.config import load_yaml
+
 
 def test_feature_cols_have_no_leakage():
-    denied = {"hospital_expire_flag", "los_hours", "dod", "outtime"}
+    denied = {"hospital_expire_flag", "los_hours", "dod", "outtime", "deathtime", "diagnoses_icd"}
     assert denied.isdisjoint(set(FEATURE_COLS))
+    assert denied.isdisjoint(set(WAVE_A_FULL_COLS))
+    assert not any(c.startswith(("elix_", "hx_", "has_")) for c in WAVE_A_FULL_COLS)
     cfg = load_yaml("features.yaml")
     assert set(FEATURE_COLS) == set(cfg["allowed"])
     assert denied.issubset(set(cfg["denied"]))
+
+
+def test_diagnoses_icd_extractors_permanently_disabled():
+    with pytest.raises(RuntimeError, match="diagnoses_icd"):
+        fetch_elixhauser()
+    with pytest.raises(RuntimeError, match="diagnoses_icd"):
+        fetch_genetic_flags()
+
+
+def test_row_to_features_updates_pre_icu_labs_and_preserves_missing_gcs():
+    feat = row_to_features(
+        {"anchor_age": 65, "gender": "M", "first_careunit": "MICU"},
+        pre_icu_labs={"lactate": 1.4, "bun": 18.0},
+        first_icu_labs={"lactate": 4.2},
+        gcs_total=None,
+    )
+    assert feat["lab_lactate"] == 4.2
+    assert feat["lab_bun"] == 18.0
+    assert feat["gcs_total"] is None
+
+
+def test_is_eligible_at_hour_filters_discharged_and_deceased():
+    row = {
+        "intime": datetime(2180, 1, 1, 10, 0, 0),
+        "outtime": datetime(2180, 1, 1, 15, 0, 0),
+        "deathtime": datetime(2180, 1, 1, 13, 30, 0),
+    }
+    assert is_eligible_at_hour(row, 1) is True
+    assert is_eligible_at_hour(row, 3) is True
+    assert is_eligible_at_hour(row, 4) is False   # t=14:00 >= deathtime 13:30
+    assert is_eligible_at_hour(row, 5) is False   # t=15:00 >= outtime 15:00
+
+
+def test_subject_split_60_20_20_zero_overlap():
+    rows = []
+    for subj in range(100):
+        for stay_off in (0, 1):
+            sid = subj * 10 + stay_off
+            for h in (1, 2, 3):
+                y = 1 if (subj < 20 and stay_off == 1 and h >= 2) else 0
+                rows.append({"subject_id": subj, "stay_id": sid, "hour_index": h, "label": y})
+    df = pd.DataFrame(rows)
+    tr, dv, te, meta = split_frame_by_subject(df, seed=42)
+    assert set(tr["subject_id"]).isdisjoint(set(dv["subject_id"]))
+    assert set(tr["subject_id"]).isdisjoint(set(te["subject_id"]))
+    assert set(dv["subject_id"]).isdisjoint(set(te["subject_id"]))
+    assert meta["n_subjects"] == {"train": 60, "dev": 20, "test": 20}
+    assert np.isclose(meta["subject_positive_rate"]["train"], 0.20)
+    assert np.isclose(meta["subject_positive_rate"]["dev"], 0.20)
+    assert np.isclose(meta["subject_positive_rate"]["test"], 0.20)
 
 
 def test_row_to_features_careunit():

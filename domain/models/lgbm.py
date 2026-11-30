@@ -40,10 +40,8 @@ def _load_training_frame() -> pd.DataFrame:
         feat = row["feature_json"] if isinstance(row["feature_json"], dict) else json.loads(row["feature_json"])
         rec = {}
         for c in FEATURE_COLS:
-            v = feat.get(c, 0)
-            if v is None:
-                v = np.nan
-            rec[c] = v
+            v = feat.get(c, None)
+            rec[c] = np.nan if v is None else float(v)
         rec["label"] = int(row["label"])
         rec["stay_id"] = row["stay_id"]
         rec["hour_index"] = int(row["hour_index"])
@@ -63,15 +61,10 @@ def train_and_save() -> dict:
     X_val, y_val = val_df[FEATURE_COLS], val_df["label"]
     X_test, y_test = test_df[FEATURE_COLS], test_df["label"]
 
-    pos = max(int(y_train.sum()), 1)
-    neg = max(len(y_train) - pos, 1)
-    scale = neg / pos
-
     model = lgb.LGBMClassifier(
         n_estimators=64,
         max_depth=4,
         learning_rate=0.1,
-        scale_pos_weight=scale,
         random_state=42,
         verbosity=-1,
     )
@@ -260,7 +253,8 @@ def _load_feature_row(stay_id: int, hour_index: int | None = None) -> dict | Non
         return None
     raw = row["feature_json"] if isinstance(row["feature_json"], dict) else json.loads(row["feature_json"])
     model_features = {
-        c: (raw.get(c, 0) if raw.get(c) is not None else 0) for c in FEATURE_COLS
+        c: (float(raw[c]) if c in raw and raw[c] is not None else float("nan"))
+        for c in FEATURE_COLS
     }
     features_display = {
         c: (raw[c] if c in raw and raw[c] is not None else None) for c in FEATURE_COLS
